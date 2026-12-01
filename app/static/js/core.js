@@ -171,6 +171,76 @@
     return -1;
   }
 
+  /* ---------- read-along timings ---------- */
+
+  // One editable timing row per printed-page marker; seconds start unfilled.
+  function buildTimingRows(markers) {
+    return markers.map(function (m) {
+      return { num: m.num, seconds: null };
+    });
+  }
+
+  /*
+   * Validate read-along timing rows.
+   * rows: [{ num, seconds }] with seconds null/''/undefined for blank rows.
+   * Rules:
+   *   - at least one configured row;
+   *   - the first configured row must be exactly 0 seconds;
+   *   - every value is a finite non-negative number;
+   *   - configured values are strictly increasing in row order.
+   * Returns { ok, message, timings }; timings is [] when ok === false.
+   */
+  function validateTimings(rows) {
+    var timings = [];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (r.seconds === null || r.seconds === '' || r.seconds === undefined) continue;
+      var v = Number(r.seconds);
+      if (!isFinite(v) || v < 0) {
+        return { ok: false, message: '纸书第 ' + r.num + ' 页的开读秒数无效', timings: [] };
+      }
+      timings.push({ num: r.num, seconds: v });
+    }
+    if (!timings.length) {
+      return { ok: false, message: '请至少填写一个开读秒数，首条从 0 秒起', timings: [] };
+    }
+    if (timings[0].seconds !== 0) {
+      return { ok: false, message: '首条开读秒数必须从 0 秒起', timings: [] };
+    }
+    for (var k = 1; k < timings.length; k++) {
+      if (!(timings[k].seconds > timings[k - 1].seconds)) {
+        return {
+          ok: false,
+          message: '纸书第 ' + timings[k].num + ' 页的秒数必须依次递增，大于上一条的 ' +
+            timings[k - 1].seconds + ' 秒',
+          timings: []
+        };
+      }
+    }
+    return { ok: true, message: '', timings: timings };
+  }
+
+  // The page whose marker is at or before time t: between two markers the
+  // previous marker wins. Timings are sorted ascending by seconds.
+  function findTimingForTime(timings, t) {
+    var chosen = null;
+    for (var i = 0; i < timings.length; i++) {
+      if (timings[i].seconds <= t) chosen = timings[i];
+      else break;
+    }
+    return chosen;
+  }
+
+  // Configured timing for a printed page number, or null when unconfigured.
+  function findTimingForPage(timings, num) {
+    var n = parseInt(num, 10);
+    if (!isFinite(n)) return null;
+    for (var i = 0; i < timings.length; i++) {
+      if (timings[i].num === n) return timings[i];
+    }
+    return null;
+  }
+
   // Printed page numbers visible on screen page [start, end).
   // A marker at offset == start belongs to this page (its content starts here).
   function printedPagesOnScreen(markers, start, end) {
@@ -191,6 +261,10 @@
     findPageForOffset: findPageForOffset,
     findMarkerOffset: findMarkerOffset,
     printedPagesOnScreen: printedPagesOnScreen,
+    buildTimingRows: buildTimingRows,
+    validateTimings: validateTimings,
+    findTimingForTime: findTimingForTime,
+    findTimingForPage: findTimingForPage,
     codePoints: codePoints
   };
 

@@ -39,6 +39,57 @@ async function currentIndex(page) {
   return page.evaluate(() => window.__reader.state.index);
 }
 
+// Build a tiny PCM WAV (mono, 8kHz, 12s) as a browser File, pick it as the
+// local recording, fill the timing rows and enter follow mode.
+async function startFollow(page, map) {
+  await page.evaluate(async (m) => {
+    const r = window.__reader;
+    r.setAudioFile(await (async () => {
+      const rate = 8000, dur = 12, n = rate * dur;
+      const buf = new ArrayBuffer(44 + n * 2);
+      const dv = new DataView(buf);
+      const ws = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+      ws(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); ws(8, 'WAVE');
+      ws(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+      dv.setUint16(22, 1, true); dv.setUint32(24, rate, true);
+      dv.setUint32(28, rate * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+      ws(36, 'data'); dv.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) dv.setInt16(44 + i * 2, Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), true);
+      return new File([buf], 'follow-demo.wav', { type: 'audio/wav' });
+    })());
+    Object.entries(m).forEach(([num, sec]) => r.setTiming(Number(num), sec));
+    r.startFollow();
+    // wait for metadata + initial seek to settle
+    await new Promise((res) => setTimeout(res, 600));
+  }, map);
+}
+
+async function followInfo(page) {
+  return page.evaluate(() => {
+    const s = window.__reader.state;
+    if (!s.follow) return null;
+    const a = s.follow.audio;
+    return {
+      active: !!s.follow,
+      currentPage: s.follow.currentPage,
+      pending: s.follow.pending,
+      paused: a.paused,
+      t: a.currentTime,
+      idx: s.index,
+      barHidden: document.getElementById('followBar').hidden
+    };
+  });
+}
+
+// Wait until the read-along locate machinery reports no pending seek.
+async function waitSettled(page) {
+  await page.waitForFunction(() => {
+    const f = window.__reader.state.follow;
+    return !f || (!f.pending && !f.audio.seeking);
+  }, null, { timeout: 5000 });
+  await page.waitForTimeout(60);
+}
+
 async function screenSignature(page) {
   return page.evaluate(() => {
     const s = window.__reader.state;
@@ -295,6 +346,223 @@ async function screenSignature(page) {
   });
   ok('per-char spans keep latin letters isolated from CJK chars', wordCheck.bad.length === 0,
     JSON.stringify(wordCheck.bad));
+
+  /* ---------- 9. read-along: recording drives page flips ---------- */
+
+  // timing map: p1=0, p2=2, p3=4, p4=6, p5=8 (page 2's row will be blanked later)
+  await startFollow(page, { 1: 0, 2: 2, 3: 4, 4: 6, 5: 8 });
+  let info = await followInfo(page);
+  ok('start follow: bar visible, first page open, recording paused at 0',
+    info && info.barHidden === false && info.currentPage === 1 && info.paused === true && info.t === 0,
+    JSON.stringify(info));
+  const p1Idx = await currentIndex(page);
+  ok('start follow: text screen opens the printed p1 first-char page',
+    (await page.evaluate(() => {
+      const s = window.__reader.state;
+      const m = s.parsed.markers.find((x) => x.num === 1);
+      const pg = s.pages[s.index];
+      return pg.start <= m.offset && m.offset < pg.end;
+    })), 'idx=' + p1Idx);
+
+  // timeupdate crossing a marker flips the text; staying inside a segment does not
+  await page.evaluate(() => {
+    const a = window.__reader.state.follow.audio;
+    a.currentTime = 1.0; a.dispatchEvent(new Event('timeupdate'));
+  });
+  await page.waitForTimeout(60);
+  ok('timeupdate inside segment p1 keeps the same printed page',
+    (await followInfo(page)).currentPage === 1);
+  await page.evaluate(() => {
+    const a = window.__reader.state.follow.audio;
+    a.currentTime = 2.0; a.dispatchEvent(new Event('timeupdate'));
+  });
+  await page.waitForTimeout(60);
+  info = await followInfo(page);
+  ok('timeupdate at p2 marker flips to printed p2', info.currentPage === 2, JSON.stringify(info));
+  const p2MarkerOn = await page.evaluate(() => {
+    const s = window.__reader.state;
+    const m = s.parsed.markers.find((x) => x.num === 2);
+    const pg = s.pages[s.index];
+    return pg.start <= m.offset && m.offset < pg.end;
+  });
+  ok('flipped screen page contains the p2 first char', p2MarkerOn);
+
+  // jump by printed page number while paused: recording moves, pause state kept
+  const pausedBefore = (await followInfo(page)).paused;
+  await page.fill('#jumpInput', '4');
+  await page.click('#btnJump');
+  await waitSettled(page);
+  info = await followInfo(page);
+  ok('jump to p4 while following: recording seeks to p4 start (6s), stays paused',
+    info.currentPage === 4 && Math.abs(info.t - 6) < 0.05 && info.paused === pausedBefore,
+    JSON.stringify(info));
+  const p4MarkerOn = await page.evaluate(() => {
+    const s = window.__reader.state;
+    const m = s.parsed.markers.find((x) => x.num === 4);
+    const pg = s.pages[s.index];
+    return pg.start <= m.offset && m.offset < pg.end;
+  });
+  ok('after settle, text shows the p4 first-char page', p4MarkerOn);
+
+  // play state is preserved across a jump as well
+  const playPromise = page.evaluate(() => window.__reader.state.follow.audio.play());
+  await page.waitForTimeout(120);
+  ok('recording can play during follow mode', (await followInfo(page)).paused === false);
+  await page.fill('#jumpInput', '3');
+  await page.click('#btnJump');
+  await waitSettled(page);
+  info = await followInfo(page);
+  ok('jump to p3 while playing: seeks to 4s and keeps playing',
+    info.currentPage === 3 && Math.abs(info.t - 4) < 0.05 && info.paused === false,
+    JSON.stringify(info));
+  await page.evaluate(() => window.__reader.state.follow.audio.pause());
+
+  /* ---------- 10. progress bar: paused drag locates text, gap keeps previous page ---------- */
+
+  // blank page 2's timing: a drop between p1(0) and p3(4) must resolve to p1
+  await page.evaluate(() => window.__reader.exitFollow());
+  await page.waitForTimeout(80);
+  ok('exit follow hides the bar', (await followInfo(page)) === null);
+  await page.evaluate(() => {
+    const r = window.__reader;
+    // explicitly clear every row first, then configure without p2
+    r.state.parsed.markers.forEach((m) => r.setTiming(m.num, null));
+  });
+  await startFollow(page, { 1: 0, 3: 4, 4: 6, 5: 8 }); // p2 row stays blank
+  // drop at 3s -> between p1 and p3 markers -> previous marker p1
+  const dur = await page.evaluate(() => window.__reader.state.follow.audio.duration);
+  await page.evaluate((d) => {
+    const bar = document.getElementById('seekBar');
+    bar.value = String((3 / d) * 100);
+    bar.dispatchEvent(new Event('input', { bubbles: true }));
+    bar.dispatchEvent(new Event('change', { bubbles: true }));
+  }, dur);
+  await waitSettled(page);
+  info = await followInfo(page);
+  ok('paused progress drag into a gap flips to the previous marker page (p1)',
+    info.currentPage === 1 && info.paused === true && Math.abs(info.t - 3) < 0.05,
+    JSON.stringify(info));
+  // drop exactly at p4 marker
+  await page.evaluate((d) => {
+    const bar = document.getElementById('seekBar');
+    bar.value = String((6 / d) * 100);
+    bar.dispatchEvent(new Event('input', { bubbles: true }));
+    bar.dispatchEvent(new Event('change', { bubbles: true }));
+  }, dur);
+  await waitSettled(page);
+  info = await followInfo(page);
+  ok('progress drag exactly on p4 marker flips to p4',
+    info.currentPage === 4 && Math.abs(info.t - 6) < 0.05, JSON.stringify(info));
+
+  /* ---------- 11. page number without configured timing: nothing moves ---------- */
+
+  const sigBeforeDrag = await screenSignature(page);
+  const tBefore = (await followInfo(page)).t;
+  await page.fill('#jumpInput', '2'); // p2 timing row is blank
+  await page.click('#btnJump');
+  await page.waitForTimeout(250);
+  info = await followInfo(page);
+  ok('jump to unconfigured p2: recording time unchanged', Math.abs(info.t - tBefore) < 0.001,
+    JSON.stringify(info));
+  ok('jump to unconfigured p2: text screen unchanged',
+    JSON.stringify(await screenSignature(page)) === JSON.stringify(sigBeforeDrag));
+  const toastNoTime = await page.locator('#toast').textContent();
+  ok('toast explains the page has no configured start time', /没有配置开读秒数/.test(toastNoTime), toastNoTime);
+
+  /* ---------- 12. rapid consecutive locates: only the last one flips the text ---------- */
+
+  const textBeforeRapid = await visibleText(page);
+  const seqBefore = await page.evaluate(() => window.__reader.state.follow.locateSeq);
+  const gate = await page.evaluate(() => {
+    const r = window.__reader;
+    const a = r.state.follow.audio;
+    // Hold every 'seeked' dispatch until release(): while pending, the text
+    // must stay on the current screen regardless of how many locates queue up.
+    const held = [];
+    a.addEventListener('seeked', (e) => { e.stopImmediatePropagation(); held.push(e); }, true);
+    window.__releaseHeldSeeked = () => {
+      held.splice(0);
+      a.dispatchEvent(new Event('seeked'));
+    };
+    r.requestLocate(4, 3, false);
+    r.requestLocate(6, 4, false);
+    r.requestLocate(8, 5, false); // last request wins
+    return { pending: r.state.follow.pending, seq: r.state.follow.locateSeq };
+  });
+  ok('three rapid locates register one pending generation',
+    gate.pending === true && gate.seq === seqBefore + 3, JSON.stringify(gate));
+  ok('rapid locates keep the current text until the seek settles',
+    (await visibleText(page)) === textBeforeRapid);
+  await page.evaluate(() => window.__releaseHeldSeeked());
+  await waitSettled(page);
+  info = await followInfo(page);
+  ok('after settling, only the last locate (p5 @8s) is applied',
+    info.currentPage === 5 && Math.abs(info.t - 8) < 0.05, JSON.stringify(info));
+  const p5MarkerOn = await page.evaluate(() => {
+    const s = window.__reader.state;
+    const m = s.parsed.markers.find((x) => x.num === 5);
+    const pg = s.pages[s.index];
+    return pg.start <= m.offset && m.offset <= pg.end;
+  });
+  ok('final screen page contains the p5 marker', p5MarkerOn);
+
+  /* ---------- 13. manual screen paging inside one recording segment ---------- */
+
+  await page.evaluate(() => {
+    const a = window.__reader.state.follow.audio;
+    a.currentTime = 8.5; // still inside segment p5
+  });
+  const segPage = (await followInfo(page)).currentPage;
+  await page.click('#btnPrev');
+  await page.waitForTimeout(60);
+  await page.evaluate(() => {
+    const a = window.__reader.state.follow.audio;
+    a.dispatchEvent(new Event('timeupdate'));
+  });
+  info = await followInfo(page);
+  ok('manual prev screen inside one segment is allowed and recording keeps its place',
+    info.currentPage === segPage && Math.abs(info.t - 8.5) < 0.05, JSON.stringify(info));
+
+  /* ---------- 14. font / resize reflow while following: text reflows, recording untouched ---------- */
+
+  const recT = (await followInfo(page)).t;
+  const anchorBefore = await page.evaluate(
+    () => window.__reader.state.pages[window.__reader.state.index].start);
+  await page.click('#btnFontPlus');
+  await page.click('#btnFontPlus');
+  await page.waitForTimeout(300);
+  info = await followInfo(page);
+  const anchorAfter = await page.evaluate(
+    () => window.__reader.state.pages[window.__reader.state.index].start);
+  ok('reflow during follow: recording position unchanged',
+    info.active && Math.abs(info.t - recT) < 0.05, JSON.stringify(info));
+  ok('reflow during follow: old first char stays on screen (anchor rule)',
+    (await page.evaluate((oldFirst) => {
+      const pg = window.__reader.state.pages[window.__reader.state.index];
+      return pg.start <= oldFirst && oldFirst < pg.end;
+    }, anchorBefore)), JSON.stringify({ anchorBefore, anchorAfter }));
+
+  /* ---------- 15. recording error: exit follow with a toast, text kept ---------- */
+
+  // open a known, stable screen page first, snapshot it, then break the recording
+  await page.evaluate(() => window.__reader.jump(3));
+  await waitSettled(page);
+  const keptText = await visibleText(page);
+  await page.evaluate(() => window.__reader.simulateAudioError());
+  await page.waitForTimeout(120);
+  ok('audio error exits follow mode', (await followInfo(page)) === null);
+  ok('audio error leaves the current text on screen', (await visibleText(page)) === keptText);
+  const errToast = await page.locator('#toast').textContent();
+  ok('toast explains the recording failed and follow mode ended', /录音/.test(errToast) && /退出跟读/.test(errToast), errToast);
+
+  /* ---------- 16. validation: timing rows must start at 0 and increase ---------- */
+
+  await page.evaluate(() => {
+    const r = window.__reader;
+    r.setTiming(1, 0); r.setTiming(3, 3); r.setTiming(4, 3);
+  });
+  const invalid = await page.evaluate(() => window.__reader.readTimings());
+  ok('equal adjacent seconds fail validation', invalid.ok === false && /递增/.test(invalid.message));
 
   await page.screenshot({ path: '/tmp/reader-shot.png', fullPage: false });
   await browser.close();

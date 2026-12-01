@@ -136,4 +136,63 @@ test('paginate with blank lines: blanks keep an interval and never duplicate cha
   assert.strictEqual(pages[0].end, 6);
 });
 
+/* ---------- read-along timings ---------- */
+
+test('buildTimingRows: one blank row per marker, first row filled by caller', () => {
+  const markers = [{ num: 1, offset: 0 }, { num: 3, offset: 9 }];
+  const rows = C.buildTimingRows(markers);
+  assert.deepStrictEqual(rows, [{ num: 1, seconds: null }, { num: 3, seconds: null }]);
+});
+
+test('validateTimings: accepts 0-first strictly increasing partial configuration', () => {
+  const rows = [
+    { num: 1, seconds: 0 },
+    { num: 2, seconds: null },   // unconfigured page allowed
+    { num: 3, seconds: 4.5 },
+    { num: 4, seconds: 12 }
+  ];
+  const r = C.validateTimings(rows);
+  assert.strictEqual(r.ok, true, r.message);
+  assert.deepStrictEqual(r.timings, [
+    { num: 1, seconds: 0 },
+    { num: 3, seconds: 4.5 },
+    { num: 4, seconds: 12 }
+  ]);
+});
+
+test('validateTimings: rejects empty, non-zero-first, negative and non-increasing input', () => {
+  assert.strictEqual(C.validateTimings([{ num: 1, seconds: null }]).ok, false);
+  assert.strictEqual(C.validateTimings([{ num: 1, seconds: 1 }]).ok, false);
+  assert.strictEqual(C.validateTimings([
+    { num: 1, seconds: 0 }, { num: 2, seconds: -2 }
+  ]).ok, false);
+  const dup = C.validateTimings([
+    { num: 1, seconds: 0 }, { num: 2, seconds: 5 }, { num: 3, seconds: 5 }
+  ]);
+  assert.strictEqual(dup.ok, false);
+  assert.ok(/递增/.test(dup.message));
+  const bad = C.validateTimings([{ num: 1, seconds: 'abc' }]);
+  assert.strictEqual(bad.ok, false);
+});
+
+test('findTimingForTime: page-start marker matches exactly, gaps keep previous page', () => {
+  const timings = [
+    { num: 1, seconds: 0 },
+    { num: 3, seconds: 4 },
+    { num: 4, seconds: 10 }
+  ];
+  assert.strictEqual(C.findTimingForTime(timings, 0).num, 1);
+  assert.strictEqual(C.findTimingForTime(timings, 3.99).num, 1);
+  assert.strictEqual(C.findTimingForTime(timings, 4).num, 3);
+  assert.strictEqual(C.findTimingForTime(timings, 9.9).num, 3);
+  assert.strictEqual(C.findTimingForTime(timings, 10).num, 4);
+  assert.strictEqual(C.findTimingForTime(timings, 999).num, 4);
+});
+
+test('findTimingForPage: configured page returns timing, missing page returns null', () => {
+  const timings = [{ num: 1, seconds: 0 }, { num: 3, seconds: 4 }];
+  assert.deepStrictEqual(C.findTimingForPage(timings, 3), { num: 3, seconds: 4 });
+  assert.strictEqual(C.findTimingForPage(timings, 2), null);
+});
+
 console.log('\n' + passed + ' core tests passed');

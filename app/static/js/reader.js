@@ -7,6 +7,7 @@
   var LS_TEXT = 'bigreader.text.v1';
   var LS_SIZE = 'bigreader.size.v1';
   var LS_ANCHOR = 'bigreader.anchor.v1';
+  var LS_TIMINGS = 'bigreader.timings.v1';
 
   var state = {
     parsed: null,      // { paras, markers, length }
@@ -16,8 +17,20 @@
     anchor: 0,         // first visible char offset; survives reflow
     size: 32,
     flashNum: null,    // printed page number whose break marker should flash
-    seq: 0             // reflow generation guard
+    seq: 0,            // reflow generation guard
+    follow: null       // read-along state, or null when not following
   };
+
+  /*
+   * follow state shape:
+   * {
+   *   audio: HTMLAudioElement, objectUrl, fileName,
+   *   timings: [{ num, seconds }] (validated, seconds ascending, first is 0),
+   *   currentPage: num of the printed page the recording is on,
+   *   locateSeq: generation counter for seek requests,
+   *   pending: true while a seek is still settling (text page stays put)
+   * }
+   */
 
   var els = {};
 
@@ -131,7 +144,9 @@
     var box = contentBox();
     if (box.height <= 0 || box.width <= 0) return;
     var pages = C.paginate(lines, box.height);
-    if (gen !== state.seq) return; // a newer relayout superseded this one
+    // A newer relayout may have been queued while we measured. Its own run
+    // owns the state update; never write partial results from this generation.
+    if (gen !== state.seq) return;
 
     state.lines = lines;
     state.pages = pages;
@@ -266,6 +281,28 @@
     render();
   }
 
+  // Open the screen page containing a printed page's first char.
+  // Flash = user-initiated jump; render = visible page change.
+  function showPrintedPage(num, flash) {
+    var offset = C.findMarkerOffset(state.parsed.markers, num);
+    if (offset < 0) return false;
+    var idx = C.findPageForOffset(state.pages, offset);
+    state.index = idx;
+    state.anchor = state.pages[idx].start;
+    if (flash) {
+      state.flashNum = num; // render() highlights exactly this printed-page marker
+    }
+    render();
+    if (flash) {
+      setTimeout(function () {
+        state.flashNum = null;
+        var tag = els.page.querySelector('.pbreak.flash');
+        if (tag) tag.classList.remove('flash');
+      }, 2000);
+    }
+    return true;
+  }
+
   function jumpToPrintedPage(num) {
     if (!state.parsed) { toast('请先粘贴文本'); return; }
     var n = parseInt(num, 10);
@@ -278,18 +315,20 @@
       toast('找不到纸书第 ' + num + ' 页，留在原处');
       return;
     }
-    // layout already exists: open the page containing that first character
-    var idx = C.findPageForOffset(state.pages, offset);
-    state.index = idx;
-    state.anchor = state.pages[idx].start;
-    state.flashNum = n; // render() highlights exactly this printed-page marker
-    render();
-    setTimeout(function () {
-      state.flashNum = null;
-      var tag = els.page.querySelector('.pbreak.flash');
-      if (tag) tag.classList.remove('flash');
-    }, 2000);
-    toast('已跳到纸书第 ' + num + ' 页首字');
+    if (state.follow) {
+      // Read-along: the recording must move to that page's start.
+      var timing = C.findTimingForPage(state.follow.timings, n);
+      if (!timing) {
+        // No time configured: nothing moves — neither text nor recording.
+        toast('纸书第 ' + n + ' 页没有配置开读秒数，正文和录音都不跳转');
+        return;
+      }
+      // Play/pause state is untouched; the text only flips once the seek settles.
+      requestLocate(timing.seconds, n, true);
+      return;
+    }
+    showPrintedPage(n, true);
+    toast('已跳到纸书第 ' + n + ' 页首字');
   }
 
   function setSize(px) {
@@ -305,12 +344,264 @@
       toast('没有可显示的正文');
       return false;
     }
+    if (state.follow) exitFollow('正文已更换，已退出跟读');
     state.parsed = parsed;
     state.anchor = 0;
     state.index = 0;
     try { localStorage.setItem(LS_TEXT, text); } catch (e) {}
     relayout(false);
+    rebuildTimingRows();
     return true;
+  }
+
+  /* ---------- read-along (录音跟读) ---------- */
+
+  var audioFile = null; // chosen File, kept across panel open/close
+  var audioObjectUrl = null;
+
+  function fmtTime(sec) {
+    var s = Math.max(0, Math.floor(Number(sec) || 0));
+    var m = Math.floor(s / 60);
+    s = s % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  // Rebuild one editable row per printed-page marker; first row is pinned at 0.
+  function rebuildTimingRows() {
+    var host = els.timingRows;
+    if (!host) return;
+    if (!state.parsed || !state.parsed.markers.length) {
+      host.innerHTML = '<p class="hint" style="margin:0">载入带纸书页号的正文后，才能配置开读秒数。</p>';
+      return;
+    }
+    var saved = {};
+    try {
+      var raw = localStorage.getItem(LS_TIMINGS);
+      if (raw) {
+        var arr = JSON.parse(raw);
+        if (Array.isArray(arr)) arr.forEach(function (t) { saved[t.num] = t.seconds; });
+      }
+    } catch (e) {}
+
+    var rows = C.buildTimingRows(state.parsed.markers);
+    var html = '';
+    for (var i = 0; i < rows.length; i++) {
+      var num = rows[i].num;
+      var val = i === 0 ? 0 : (saved[num] !== undefined ? saved[num] : '');
+      var readonly = i === 0 ? ' readonly' : '';
+      html += '<div class="timing-row">' +
+        '<span class="t-num">纸书第 ' + num + ' 页</span>' +
+        '<input type="number" min="0" step="0.1" inputmode="decimal" data-num="' + num +
+        '" data-first="' + (i === 0 ? '1' : '0') + '" value="' + val + '"' + readonly + '>' +
+        '<span class="t-unit">秒</span></div>';
+    }
+    host.innerHTML = html;
+  }
+
+  function readTimingRows() {
+    var rows = [];
+    var inputs = els.timingRows.querySelectorAll('input[data-num]');
+    for (var i = 0; i < inputs.length; i++) {
+      var inp = inputs[i];
+      var v = inp.value.trim();
+      rows.push({
+        num: parseInt(inp.getAttribute('data-num'), 10),
+        seconds: v === '' ? null : Number(v)
+      });
+    }
+    return rows;
+  }
+
+  function persistTimings(timings) {
+    try { localStorage.setItem(LS_TIMINGS, JSON.stringify(timings)); } catch (e) {}
+  }
+
+  function setFollowChrome(on) {
+    els.followBar.hidden = !on;
+    els.followState.hidden = !on;
+    els.btnStartFollow.textContent = on ? '跟读进行中…' : '开始跟读';
+    els.btnStartFollow.disabled = !!on;
+    els.btnExitFollow.hidden = !on;
+  }
+
+  function updateFollowChrome() {
+    if (!state.follow) return;
+    var a = state.follow.audio;
+    els.followState.textContent = '跟读中 · 纸书第 ' + state.follow.currentPage + ' 页';
+    els.btnPlay.textContent = a.paused ? '▶ 播放' : '⏸ 暂停';
+    var dur = isFinite(a.duration) ? a.duration : 0;
+    els.seekTime.textContent = fmtTime(a.currentTime) + ' / ' + fmtTime(dur);
+    if (!els.seekBar.disabled && dur > 0) {
+      els.seekBar.value = String((a.currentTime / dur) * 100);
+    }
+  }
+
+  function startFollow() {
+    if (!state.parsed) { toast('请先粘贴文本'); return; }
+    if (!state.parsed.markers.length) { toast('正文里没有纸书页号，无法跟读'); return; }
+    if (!audioFile) { toast('请先选择一份本地朗读录音'); return; }
+
+    var check = C.validateTimings(readTimingRows());
+    if (!check.ok) { toast(check.message); return; }
+    var timings = check.timings;
+
+    var audio;
+    if (state.follow && state.follow.audio) {
+      audio = state.follow.audio;
+    } else {
+      audio = new Audio();
+      audio.preload = 'auto';
+    }
+    if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+    audioObjectUrl = URL.createObjectURL(audioFile);
+    audio.src = audioObjectUrl;
+
+    state.follow = {
+      audio: audio,
+      objectUrl: audioObjectUrl,
+      fileName: audioFile.name,
+      timings: timings,
+      currentPage: timings[0].num,
+      locateSeq: 0,
+      pending: false,
+      pendingTimer: null
+    };
+    wireAudioEvents(audio);
+    persistTimings(timings);
+    setFollowChrome(true);
+    els.followPanel.classList.remove('open');
+    els.seekBar.disabled = true; // enabled once metadata (duration) is known
+
+    // First timing is 0 by validation: start from the first page's first char.
+    requestLocate(0, timings[0].num, false);
+    toast('跟读开始：录音播到页首标记即自动翻页');
+  }
+
+  function exitFollow(message) {
+    if (!state.follow) return;
+    var f = state.follow;
+    if (f.pendingTimer) { clearTimeout(f.pendingTimer); f.pendingTimer = null; }
+    try { f.audio.pause(); } catch (e) {}
+    f.audio.onloadedmetadata = null;
+    f.audio.ontimeupdate = null;
+    f.audio.onseeked = null;
+    f.audio.onerror = null;
+    f.audio.onplay = null;
+    f.audio.onpause = null;
+    f.audio.removeAttribute('src');
+    try { f.audio.load(); } catch (e) {}
+    if (f.objectUrl) { try { URL.revokeObjectURL(f.objectUrl); } catch (e) {} }
+    audioObjectUrl = null;
+    state.follow = null;
+    setFollowChrome(false);
+    if (message) toast(message);
+    // The text on screen is deliberately left untouched.
+  }
+
+  /* ----- audio element events ----- */
+
+  function wireAudioEvents(audio) {
+    audio.onloadedmetadata = function () {
+      if (!state.follow || state.follow.audio !== audio) return;
+      els.seekBar.disabled = !isFinite(audio.duration) || audio.duration === 0;
+      updateFollowChrome();
+    };
+    audio.ontimeupdate = onTimeUpdate;
+    audio.onseeked = onSeeked;
+    audio.onerror = onAudioError;
+    audio.onplay = updateFollowChrome;
+    audio.onpause = updateFollowChrome;
+    audio.onended = updateFollowChrome;
+  }
+
+  function onAudioError() {
+    // Recording failed to load/decode: stop following, keep the current text.
+    exitFollow('录音无法播放，已退出跟读；当前正文保留不变');
+  }
+
+  function onTimeUpdate() {
+    var f = state.follow;
+    if (!f) return;
+    var audio = f.audio;
+    // While a requested seek is still settling, keep the text where it is:
+    // the pending locate decides the page when 'seeked' fires.
+    if (f.pending || audio.seeking) { updateFollowChrome(); return; }
+    // At natural end some browsers reset currentTime toward 0; the last page
+    // reached during playback must stay on screen.
+    if (audio.ended) { updateFollowChrome(); return; }
+    var hit = C.findTimingForTime(f.timings, audio.currentTime);
+    if (hit && hit.num !== f.currentPage) {
+      // Reached a page-start marker: flip to that printed page.
+      f.currentPage = hit.num;
+      showPrintedPage(hit.num, false);
+    }
+    updateFollowChrome();
+  }
+
+  function onSeeked() {
+    var f = state.follow;
+    if (!f) return;
+    if (f.pendingTimer) { clearTimeout(f.pendingTimer); f.pendingTimer = null; }
+    var job = f.job;
+    f.pending = false;
+    if (!job) { updateFollowChrome(); return; }
+    f.job = null;
+    // Only the most recent locate request flips the text.
+    if (job.seq !== f.locateSeq) { updateFollowChrome(); return; }
+    f.currentPage = job.num;
+    showPrintedPage(job.num, job.flash);
+    if (job.flash) toast('已跳到纸书第 ' + job.num + ' 页首字');
+    updateFollowChrome();
+  }
+
+  // Settle callback shared by 'seeked' and the safety timer; bail out if the
+  // follow session ended (e.g. recording error) while a seek was still pending,
+  // so an expiring timer can never move the text after exit.
+  function settleLocate(seq) {
+    if (!state.follow || state.follow.pending !== true) return;
+    if (seq !== state.follow.locateSeq) return;
+    onSeeked();
+  }
+
+  /*
+   * Move the recording to time `seconds` and, once the seek settles, open
+   * printed page `num`. Rapid consecutive requests share one generation
+   * counter: earlier results are discarded and the visible text does not move
+   * until the last request finishes. Play/pause state is never changed here.
+   */
+  function requestLocate(seconds, num, flash) {
+    var f = state.follow;
+    if (!f) return;
+    var seq = ++f.locateSeq;
+    var audio = f.audio;
+    f.pending = true;
+    f.job = { seq: seq, num: num, flash: !!flash };
+
+    var doSeek = function () {
+      if (!state.follow || state.follow !== f) return;
+      if (seq !== f.locateSeq) return; // superseded while waiting for metadata
+      if (f.pendingTimer) { clearTimeout(f.pendingTimer); f.pendingTimer = null; }
+      try {
+        audio.currentTime = Math.max(0, seconds);
+      } catch (e) {
+        onAudioError();
+        return;
+      }
+      // Safety net: if no 'seeked' ever fires, settle with the latest request.
+      f.pendingTimer = setTimeout(function () { settleLocate(seq); }, 800);
+    };
+
+    if (audio.readyState >= 1 && isFinite(audio.duration)) {
+      doSeek();
+    } else {
+      // metadata not ready yet; seek once it arrives
+      audio.addEventListener('loadedmetadata', doSeek, { once: true });
+      f.pendingTimer = setTimeout(function () {
+        if (!state.follow || state.follow !== f || !f.pending) return;
+        if (seq !== f.locateSeq) return;
+        doSeek();
+      }, 800);
+    }
   }
 
   /* ---------- boot ---------- */
@@ -324,6 +615,18 @@
     els.printedInfo = $('printedInfo');
     els.btnPrev = $('btnPrev');
     els.btnNext = $('btnNext');
+    els.followPanel = $('followPanel');
+    els.timingRows = $('timingRows');
+    els.audioFile = $('audioFile');
+    els.audioFileName = $('audioFileName');
+    els.followBar = $('followBar');
+    els.followState = $('followState');
+    els.seekBar = $('seekBar');
+    els.seekTime = $('seekTime');
+    els.btnPlay = $('btnPlay');
+    els.btnStartFollow = $('btnStartFollow');
+    els.btnExitFollow = $('btnExitFollow');
+    els.btnStopFollow = $('btnStopFollow');
 
     $('btnPrev').addEventListener('click', function () { go(-1); });
     $('btnNext').addEventListener('click', function () { go(1); });
@@ -351,6 +654,49 @@
         if (loadText(t)) panel.classList.remove('open');
       });
     });
+
+    /* ----- read-along panel & controls ----- */
+    $('btnToggleFollow').addEventListener('click', function () {
+      if (!state.parsed) { toast('请先粘贴文本再配置录音跟读'); return; }
+      els.followPanel.classList.toggle('open');
+    });
+
+    els.audioFile.addEventListener('change', function () {
+      var file = this.files && this.files[0];
+      if (!file) return;
+      audioFile = file;
+      els.audioFileName.textContent = file.name;
+    });
+
+    els.btnStartFollow.addEventListener('click', startFollow);
+    els.btnExitFollow.addEventListener('click', function () { exitFollow('已退出跟读'); });
+    els.btnStopFollow.addEventListener('click', function () { exitFollow('已退出跟读'); });
+
+    els.btnPlay.addEventListener('click', function () {
+      if (!state.follow) return;
+      var a = state.follow.audio;
+      if (a.paused) {
+        var p = a.play();
+        if (p && typeof p.catch === 'function') p.catch(onAudioError);
+      } else {
+        a.pause();
+      }
+    });
+
+    // Dragging the progress bar locates by the drop point. Works while paused:
+    // the text follows the same locate path, play/pause state is untouched.
+    // Between two markers the previous marker's page wins.
+    function seekFromBar() {
+      if (!state.follow || els.seekBar.disabled) return;
+      var a = state.follow.audio;
+      if (!isFinite(a.duration) || a.duration <= 0) return;
+      var t = (Number(els.seekBar.value) / 100) * a.duration;
+      var hit = C.findTimingForTime(state.follow.timings, t);
+      if (!hit) return;
+      requestLocate(t, hit.num, false);
+    }
+    els.seekBar.addEventListener('input', seekFromBar);
+    els.seekBar.addEventListener('change', seekFromBar);
 
     document.addEventListener('keydown', function (e) {
       if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') return;
@@ -384,6 +730,7 @@
       } else {
         updateChrome();
       }
+      rebuildTimingRows();
     } catch (e) {
       updateChrome();
     }
@@ -396,6 +743,19 @@
       go: go,
       setSize: setSize,
       relayout: function () { relayout(true); },
+      startFollow: startFollow,
+      exitFollow: exitFollow,
+      requestLocate: function (seconds, num, flash) { requestLocate(seconds, num, flash); },
+      setAudioFile: function (file) {
+        audioFile = file;
+        if (els.audioFileName) els.audioFileName.textContent = file ? file.name : '未选择文件';
+      },
+      setTiming: function (num, seconds) {
+        var inp = els.timingRows.querySelector('input[data-num="' + num + '"]');
+        if (inp) inp.value = seconds === null || seconds === undefined ? '' : String(seconds);
+      },
+      readTimings: function () { return C.validateTimings(readTimingRows()); },
+      simulateAudioError: function () { onAudioError(); },
       core: C
     };
   }

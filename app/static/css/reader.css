@@ -21,6 +21,7 @@ html, body {
 }
 
 body {
+  position: relative;
   display: grid;
   grid-template-rows: var(--toolbar-h) 1fr var(--pager-h);
   grid-template-columns: 100%;
@@ -90,6 +91,96 @@ button.ghost { background: transparent; }
   border-radius: 999px;
   white-space: nowrap;
 }
+.follow-state {
+  font-size: 13px;
+  color: #fff;
+  background: var(--accent);
+  padding: 4px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* ---------- read-along config panel ---------- */
+.follow-panel { max-height: 56vh; }
+
+.follow-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 14px;
+}
+.follow-file label { font-size: 13px; color: var(--muted); }
+.audio-file-name {
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timing-rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px 14px;
+  max-height: 26vh;
+  overflow: auto;
+  padding: 4px 2px 10px;
+}
+.timing-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.timing-row .t-num {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-weight: 600;
+}
+.timing-row input {
+  width: 84px;
+  padding: 5px 8px;
+  font-size: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.timing-row .t-unit { font-size: 12px; color: var(--muted); }
+
+/* ---------- read-along control bar ----------
+ * Overlay (not a grid row): showing/hiding it must never change the reader
+ * box size, so pagination and the current anchor stay untouched. */
+.follow-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: var(--pager-h);
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--line);
+  background: #fff7ee;
+  box-shadow: 0 -4px 14px rgba(35, 33, 29, .08);
+}
+.follow-bar[hidden] { display: none; }
+
+#seekBar { flex: 1 1 auto; accent-color: var(--accent); cursor: pointer; }
+#seekBar:disabled { cursor: default; }
+.seek-time {
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  min-width: 104px;
+  text-align: right;
+}
+.follow-hint { font-size: 12px; color: var(--muted); white-space: nowrap; }
 
 /* ---------- input panel ---------- */
 .input-panel {
@@ -257,7 +348,8 @@ button.ghost { background: transparent; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 @media (max-width: 720px) {
-  .pager-tip, .printed-info { display: none; }
+  .pager-tip, .printed-info, .follow-hint { display: none; }
   .toolbar { gap: 8px; padding: 0 8px; }
   .brand { font-size: 15px; }
+  .follow-bar { gap: 8px; padding: 0 10px; }
 }
